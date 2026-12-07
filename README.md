@@ -121,6 +121,9 @@ Item ID ──► Item Embedding (MLP dim=64) ─┘
 **Train / Validation / Test Split:**  
 Temporal split per user: last 10% of ratings → test, previous 10% → validation, remaining 80% → train. This prevents data leakage and simulates a realistic evaluation scenario.
 
+**Relevance:** a test movie counts as a hit only if the user rated it **≥ 4** (y = 1 iff r ≥ 4, as in the proposal).
+Movies rated in train *or* validation are excluded from recommendations; validation is used for early stopping only.
+
 ---
 
 ## 🔬 Methods
@@ -170,7 +173,8 @@ All models are evaluated on the same temporal test split with the following metr
 | Precision at K | P@K | Fraction of recommended items that are relevant |
 | Recall at K | R@K | Fraction of relevant items that are recommended |
 | Normalized DCG | NDCG@K | Ranking quality weighted by position |
-| Mean Avg. Precision | mAP | Average precision across all relevant items |
+| Mean Avg. Precision | MAP@K | Average precision of the top-K list |
+| Logloss | — | Calibration of NeuMF's probabilities (pointwise) |
 | Area Under ROC | AUC | Binary classification performance |
 | Root Mean Squared Error | RMSE | Rating prediction error (SVD baseline) |
 | Mean Absolute Error | MAE | Average absolute rating error (SVD baseline) |
@@ -225,8 +229,7 @@ MovieRecSysProject/
 │   ├── intermediate_report/     ← IEEE 5-6 page report (02 Dec deadline)
 │   └── final_report/            ← IEEE final report (02 Jan deadline)
 │
-└── demo/
-    └── app.py                   ← Streamlit interactive demo (optional)
+└── demo/                        ← (planned) Streamlit interactive demo
 ```
 
 ---
@@ -261,8 +264,6 @@ pip install -r requirements.txt
 # Download from: https://grouplens.org/datasets/movielens/1m/
 # Unzip ml-1m.zip and place the ml-1m/ folder under data/raw/
 
-# Option B — Automated
-python scripts/download_data.py
 ```
 
 Expected structure after setup:
@@ -340,7 +341,7 @@ python -m src.models.funnel_pipeline --config experiments/config.yaml
 |------|-------------|--------|
 | 29 Oct 2026 | Project Topic | ✅ Accepted |
 | 04 Nov 2026 | Project Proposal (IEEE 1-2 pages) | ✅ Submitted |
-| **02 Dec 2026** | **Intermediate Report (IEEE 5-6 pages)** | ⏳ In Progress |
+| **11 Dec 2026** | **Intermediate Report (IEEE 5-6 pages)** — postponed from 02 Dec | ⏳ In Progress |
 | 23 Dec 2026 | Demo/Presentation + All Code Submission | 🔜 Upcoming |
 | 23–30 Dec 2026 | Live Demo/Presentation | 🔜 Upcoming |
 | 02 Jan 2027 | Final Report | 🔜 Upcoming |
@@ -392,17 +393,28 @@ evaluation:
 
 This project uses Git for version control as required by the course.
 
+**Workflow (GitHub Flow):** `main` is always runnable. Every piece of work lives on a
+short-lived branch created from `main`, is committed in small steps (at least one commit per
+working day), pushed the same day, and merged back through a Pull Request.
+
 ```
-main      ← Stable, submission-ready
-└── dev   ← Active development
-    ├── feature/data-pipeline
-    ├── feature/svd-stage1
-    ├── feature/ncf-stage2
-    └── feature/funnel-integration
+main                              ← stable, always runnable
+├── fix/relevance-protocol        ← one topic per branch, lives 1–3 days
+├── feat/popularity-baseline
+├── exp/funnel-n-sweep
+└── docs/intermediate-report
 ```
 
-Commits follow [Conventional Commits](https://www.conventionalcommits.org/) format:  
-`feat: add NeuMF model with GMF and MLP branches`
+| Prefix | Use for |
+|--------|---------|
+| `feat/` | new model / feature |
+| `fix/`  | bug fix |
+| `exp/`  | running an experiment, recording results |
+| `docs/` | README, reports |
+| `refactor/`, `chore/` | restructuring, housekeeping |
+
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/):
+`feat(ncf): re-sample negatives every epoch`, `fix(metrics): correct AUC`, `exp(funnel): N=100 results`.
 
 ---
 
