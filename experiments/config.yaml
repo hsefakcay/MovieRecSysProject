@@ -4,6 +4,7 @@ data:
   val_ratio: 0.1
   min_interactions: 5
   random_seed: 42
+  relevance_threshold: 4      # rating >= 4  → liked (y=1), as in the proposal
 
 stage1:
   svd:
@@ -13,7 +14,7 @@ stage1:
     reg_all: 0.02
   cbf:
     feature: genres
-  top_n_candidates: 100
+  top_n_candidates: 100       # TOTAL candidate budget N handed to Stage 2
   candidate_sizes: [50, 100, 200]
 
 stage2:
@@ -23,9 +24,13 @@ stage2:
     dropout: 0.2
     lr: 0.001
     weight_decay: 1.0e-5
-    n_epochs: 20
-    batch_size: 1024
-    n_negatives: 4
+    n_epochs: 20              # upper bound; early stopping usually stops earlier
+    batch_size: 2048
+    n_negatives: 4            # sampled unobserved negatives per positive
+    explicit_negatives: true  # rated < 4 → label 0
+    patience: 3               # early stopping on validation NDCG@10
+    val_users: 1000           # users sampled for the per-epoch validation check
 
 evaluation:
   K_values: [5, 10, 20]
+  logloss_negatives: 4

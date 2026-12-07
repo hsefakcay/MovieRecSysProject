@@ -4,7 +4,8 @@ Data loader for MovieLens 1M dataset.
 Handles:
   - Parsing ratings.dat, movies.dat, users.dat
   - Temporal train/validation/test split (per user, by timestamp)
-  - Negative sample generation for NCF training
+  - Relevance definition (rating >= relevance_threshold, default 4)
+  - Fast, vectorised negative sampling for NCF training
   - 0-indexed user/item ID remapping
 """
 
@@ -37,12 +38,16 @@ class MovieLensLoader:
         val_ratio: float  = 0.1,
         min_interactions: int = 5,
         random_seed: int = 42,
+        relevance_threshold: float = 4.0,
     ):
         self.data_path = Path(data_path)
         self.test_ratio = test_ratio
         self.val_ratio  = val_ratio
         self.min_interactions = min_interactions
         self.random_seed = random_seed
+        # A rating >= this value means "the user LIKED the item" (y = 1).
+        # As stated in the project proposal: y_ui = 1 if r_ui >= 4 else 0.
+        self.relevance_threshold = relevance_threshold
 
         # Populated after load
         self.ratings: pd.DataFrame | None = None
@@ -172,58 +177,146 @@ class MovieLensLoader:
     # Negative sampling (for NCF)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _pair_keys(users: np.ndarray, items: np.ndarray, n_items: int) -> np.ndarray:
+        """Encode (user, item) pairs as a single int64 key: user * n_items + item."""
+        return users.astype(np.int64) * n_items + items.astype(np.int64)
+
+    def sample_unobserved(
+        self,
+        users: np.ndarray,
+        seen_keys: np.ndarray,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        """
+        For every entry in `users`, draw one random item the user has NOT
+        interacted with (rejection sampling, fully vectorised).
+
+        Args:
+            users:     array of user indices (one negative is drawn per entry)
+            seen_keys: SORTED int64 array of observed pair keys (see _pair_keys)
+            rng:       numpy random generator
+
+        Returns:
+            array of item indices, same length as `users`
+        """
+        items = rng.integers(0, self.n_items, size=len(users))
+        bad = np.isin(self._pair_keys(users, items, self.n_items), seen_keys)
+        # Re-draw only the collisions until none are left (few rounds: ~4.5% density)
+        while bad.any():
+            idx = np.flatnonzero(bad)
+            items[idx] = rng.integers(0, self.n_items, size=len(idx))
+            bad[idx] = np.isin(
+                self._pair_keys(users[idx], items[idx], self.n_items), seen_keys
+            )
+        return items
+
     def generate_negatives(
         self,
         train_df: pd.DataFrame,
         n_neg: int = 4,
+        explicit_negatives: bool = True,
+        seed: int | None = None,
     ) -> pd.DataFrame:
         """
-        For each positive (user, item) pair in train_df, sample `n_neg`
-        negative items that the user has NOT interacted with.
+        Build a labelled pointwise training set for NeuMF.
 
-        Returns a DataFrame with columns: user_idx, item_idx, label (0/1)
+        Labels follow the proposal (y = 1 iff rating >= relevance_threshold):
+          * positives          : train ratings >= threshold           → label 1
+          * explicit negatives : train ratings <  threshold (optional) → label 0
+            (the user watched the movie and did NOT like it)
+          * sampled negatives  : `n_neg` random UNOBSERVED items per positive → label 0
+
+        Call it once per epoch with a different `seed` to get fresh negatives
+        every epoch (as in the original NCF paper).
+
+        Returns:
+            DataFrame with columns: user_idx, item_idx, label (0/1)
         """
-        rng = np.random.default_rng(self.random_seed)
+        rng = np.random.default_rng(self.random_seed if seed is None else seed)
 
-        # Build set of observed items per user (for fast exclusion)
-        user_items: dict[int, set[int]] = (
-            train_df.groupby("user_idx")["item_idx"]
-            .apply(set)
-            .to_dict()
-        )
+        liked = train_df["rating"].values >= self.relevance_threshold
+        pos = train_df.loc[liked, ["user_idx", "item_idx"]]
 
-        all_items = np.arange(self.n_items)
-        rows = []
+        seen_keys = np.sort(self._pair_keys(
+            train_df["user_idx"].values, train_df["item_idx"].values, self.n_items
+        ))
 
-        for _, row in train_df.iterrows():
-            u = int(row["user_idx"])
-            pos_item = int(row["item_idx"])
-            rows.append((u, pos_item, 1))
+        neg_users = np.repeat(pos["user_idx"].values, n_neg)
+        neg_items = self.sample_unobserved(neg_users, seen_keys, rng)
 
-            seen = user_items.get(u, set())
-            neg_pool = np.setdiff1d(all_items, list(seen), assume_unique=True)
+        parts = [
+            pd.DataFrame({"user_idx": pos["user_idx"].values,
+                          "item_idx": pos["item_idx"].values, "label": 1}),
+            pd.DataFrame({"user_idx": neg_users, "item_idx": neg_items, "label": 0}),
+        ]
+        if explicit_negatives:
+            low = train_df.loc[~liked, ["user_idx", "item_idx"]]
+            parts.append(pd.DataFrame({"user_idx": low["user_idx"].values,
+                                       "item_idx": low["item_idx"].values, "label": 0}))
 
-            neg_samples = rng.choice(
-                neg_pool,
-                size=min(n_neg, len(neg_pool)),
-                replace=False,
-            )
-            for neg_item in neg_samples:
-                rows.append((u, int(neg_item), 0))
+        out = pd.concat(parts, ignore_index=True)
+        out["label"] = out["label"].astype(np.float32)
+        return out
 
-        return pd.DataFrame(rows, columns=["user_idx", "item_idx", "label"])
+    def build_pointwise_eval_set(
+        self,
+        eval_df: pd.DataFrame,
+        seen_df: pd.DataFrame,
+        n_neg: int = 4,
+    ) -> pd.DataFrame:
+        """
+        Labelled set for Logloss evaluation on val/test:
+        every eval rating (label = rating >= threshold) + `n_neg` random
+        unobserved items per row (label 0). Fixed seed → identical for all models.
+        """
+        rng = np.random.default_rng(self.random_seed + 1)
+        all_seen = pd.concat([seen_df, eval_df])
+        seen_keys = np.sort(self._pair_keys(
+            all_seen["user_idx"].values, all_seen["item_idx"].values, self.n_items
+        ))
+        neg_users = np.repeat(eval_df["user_idx"].values, n_neg)
+        neg_items = self.sample_unobserved(neg_users, seen_keys, rng)
+        return pd.concat([
+            pd.DataFrame({
+                "user_idx": eval_df["user_idx"].values,
+                "item_idx": eval_df["item_idx"].values,
+                "label": (eval_df["rating"].values >= self.relevance_threshold).astype(np.float32),
+            }),
+            pd.DataFrame({"user_idx": neg_users, "item_idx": neg_items, "label": 0.0}),
+        ], ignore_index=True)
 
     # ------------------------------------------------------------------
     # Utilities
     # ------------------------------------------------------------------
 
-    def get_user_history(self, train_df: pd.DataFrame) -> dict[int, set[int]]:
-        """Return dict: user_idx → set of item_idx seen in train_df."""
-        return train_df.groupby("user_idx")["item_idx"].apply(set).to_dict()
+    def get_user_history(self, *dfs: pd.DataFrame) -> dict[int, set[int]]:
+        """
+        Return dict: user_idx → set of item_idx the user has already rated
+        in ANY of the given DataFrames (any rating value).
 
-    def get_test_items(self, test_df: pd.DataFrame) -> dict[int, set[int]]:
-        """Return dict: user_idx → set of item_idx in test set (ground truth)."""
-        return test_df.groupby("user_idx")["item_idx"].apply(set).to_dict()
+        These items are excluded from recommendations. At test time pass
+        BOTH train and validation: get_user_history(train_df, val_df),
+        otherwise already-rated validation movies waste top-K slots.
+        """
+        df = pd.concat(dfs) if len(dfs) > 1 else dfs[0]
+        return df.groupby("user_idx")["item_idx"].apply(set).to_dict()
+
+    def get_test_items(
+        self,
+        test_df: pd.DataFrame,
+        only_relevant: bool = True,
+    ) -> dict[int, set[int]]:
+        """
+        Ground truth for ranking evaluation: user_idx → set of RELEVANT items,
+        i.e. test ratings >= relevance_threshold (the movies the user liked).
+        A 1-star movie in the test period is NOT a correct recommendation.
+        Users without any liked test item are dropped from evaluation.
+        """
+        df = test_df
+        if only_relevant:
+            df = test_df[test_df["rating"] >= self.relevance_threshold]
+        return df.groupby("user_idx")["item_idx"].apply(set).to_dict()
 
     def summary(self) -> None:
         """Print dataset statistics."""
