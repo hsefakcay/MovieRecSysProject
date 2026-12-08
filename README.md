@@ -158,6 +158,7 @@ Based on: *He et al., "Neural Collaborative Filtering," WWW 2017*
 
 | Configuration | Stage 1 | Stage 2 | Role |
 |---------------|---------|---------|------|
+| **Baseline 0** | Popularity (full catalog) | — | Non-personalised sanity check |
 | **Baseline A** | SVD (full catalog) | — | Traditional MF baseline |
 | **Baseline B** | Full catalog | NCF | Deep learning upper bound |
 | **Proposed** | SVD + CBF (Top-N) | NCF | Two-stage funnel |
