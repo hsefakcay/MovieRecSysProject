@@ -12,17 +12,23 @@ Architecture:
     Final layer: concatenate GMF output + MLP output → FC(1) → Sigmoid
 
 Training:
-    - Binary Cross-Entropy loss on implicit feedback
-    - Negative sampling (n_neg negatives per positive)
+    - Binary Cross-Entropy loss; label y = 1 iff rating >= 4 (proposal, Eq. 1)
+    - Negatives: n_neg random unobserved items per positive, RE-SAMPLED every
+      epoch (as in He et al.), plus watched-but-disliked items (rating < 4)
     - Adam optimizer
+    - Early stopping on validation NDCG@10 (best weights are restored)
     - Device: MPS (Apple Silicon) > CUDA > CPU
 
 Usage:
     model = NeuMF(n_users, n_items)
     trainer = NCFTrainer(model, device="mps")
-    trainer.train(train_df, loader, n_epochs=20)
-    recs = trainer.recommend_from_candidates(user_idx, candidates, k=10)
+    trainer.train(lambda epoch: loader.generate_negatives(train_df, 4, seed=epoch),
+                  n_epochs=20, val_fn=make_ranking_val_fn(trainer, val_items, history))
+    recs = trainer.recommend_all(candidates_per_user, k=10)
 """
+
+import copy
+from typing import Callable
 
 import numpy as np
 import pandas as pd
@@ -174,8 +180,9 @@ class NCFTrainer:
 
     Usage:
         trainer = NCFTrainer(model)
-        trainer.train(train_neg_df, n_epochs=20, batch_size=1024)
-        recs = trainer.recommend_from_candidates(user_idx, candidates, k=10)
+        trainer.train(epoch_data_fn, n_epochs=20, batch_size=2048, val_fn=val_fn)
+        recs = trainer.recommend_all(candidates_per_user, k=10)
+        full = trainer.recommend_full_catalog(users, user_history, n_items, k=None)
     """
 
     def __init__(
@@ -192,6 +199,8 @@ class NCFTrainer:
         )
         self.criterion = nn.BCELoss()
         self.train_losses: list[float] = []
+        self.val_scores: list[float] = []
+        self.best_epoch: int | None = None
 
         print(f"[NeuMF] Device: {self.device}")
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -201,125 +210,185 @@ class NCFTrainer:
     # Training
     # ------------------------------------------------------------------
 
-    def train(
-        self,
-        train_neg_df: pd.DataFrame,
-        n_epochs: int = 20,
-        batch_size: int = 1024,
-        num_workers: int = 0,
-    ) -> None:
-        """
-        Train NeuMF on the negative-sampled training set.
-
-        Args:
-            train_neg_df: DataFrame with [user_idx, item_idx, label (0/1)]
-            n_epochs:     number of training epochs
-            batch_size:   mini-batch size
-            num_workers:  DataLoader workers (0 = main process)
-        """
-        dataset = NCFDataset(train_neg_df)
-        loader  = DataLoader(
-            dataset, batch_size=batch_size, shuffle=True, num_workers=num_workers
-        )
+    def _run_epoch(self, df: pd.DataFrame, batch_size: int) -> float:
+        """One pass over a labelled DataFrame. Batches are sliced from tensors
+        directly (much faster than a per-sample Dataset/DataLoader)."""
+        users  = torch.tensor(df["user_idx"].to_numpy(), dtype=torch.long)
+        items  = torch.tensor(df["item_idx"].to_numpy(), dtype=torch.long)
+        labels = torch.tensor(df["label"].to_numpy(), dtype=torch.float32)
+        perm = torch.randperm(len(users))
 
         self.model.train()
+        total, n_batches = 0.0, 0
+        for start in range(0, len(perm), batch_size):
+            idx = perm[start: start + batch_size]
+            u = users[idx].to(self.device)
+            i = items[idx].to(self.device)
+            y = labels[idx].to(self.device)
+
+            self.optimizer.zero_grad()
+            loss = self.criterion(self.model(u, i), y)
+            loss.backward()
+            self.optimizer.step()
+            total += loss.item()
+            n_batches += 1
+        return total / max(n_batches, 1)
+
+    def train(
+        self,
+        epoch_data: pd.DataFrame | Callable[[int], pd.DataFrame],
+        n_epochs: int = 20,
+        batch_size: int = 2048,
+        val_fn: Callable[[], float] | None = None,
+        patience: int = 3,
+    ) -> None:
+        """
+        Train NeuMF.
+
+        Args:
+            epoch_data: either a fixed labelled DataFrame [user_idx, item_idx, label]
+                        or a function epoch -> DataFrame (fresh negatives every epoch)
+            n_epochs:   maximum number of epochs
+            batch_size: mini-batch size
+            val_fn:     function returning a validation score (higher = better),
+                        e.g. NDCG@10 on the validation split. Enables early stopping.
+            patience:   stop after this many epochs without validation improvement
+        """
+        best_score, best_state, bad_epochs = -np.inf, None, 0
+
         for epoch in range(1, n_epochs + 1):
-            epoch_loss = 0.0
-            for users, items, labels in loader:
-                users  = users.to(self.device)
-                items  = items.to(self.device)
-                labels = labels.to(self.device)
-
-                self.optimizer.zero_grad()
-                preds = self.model(users, items)
-                loss  = self.criterion(preds, labels)
-                loss.backward()
-                self.optimizer.step()
-                epoch_loss += loss.item()
-
-            avg_loss = epoch_loss / len(loader)
+            df = epoch_data(epoch) if callable(epoch_data) else epoch_data
+            avg_loss = self._run_epoch(df, batch_size)
             self.train_losses.append(avg_loss)
-            print(f"  Epoch {epoch:>3}/{n_epochs} | Loss: {avg_loss:.4f}")
+
+            msg = f"  Epoch {epoch:>3}/{n_epochs} | Loss: {avg_loss:.4f}"
+            if val_fn is not None:
+                score = val_fn()
+                self.val_scores.append(score)
+                msg += f" | Val NDCG@10: {score:.4f}"
+                if score > best_score:
+                    best_score, bad_epochs, self.best_epoch = score, 0, epoch
+                    best_state = copy.deepcopy(self.model.state_dict())
+                    msg += "  *"
+                else:
+                    bad_epochs += 1
+            print(msg)
+
+            if val_fn is not None and bad_epochs >= patience:
+                print(f"  Early stopping — best epoch {self.best_epoch} (Val NDCG@10 = {best_score:.4f})")
+                break
+
+        if best_state is not None:
+            self.model.load_state_dict(best_state)
 
     # ------------------------------------------------------------------
     # Inference
     # ------------------------------------------------------------------
 
     @torch.no_grad()
-    def score_candidates(
+    def score_pairs(
         self,
-        user_idx: int,
-        candidates: list[int],
-        batch_size: int = 512,
+        users: np.ndarray,
+        items: np.ndarray,
+        batch_size: int = 65536,
     ) -> np.ndarray:
-        """
-        Score a list of candidate items for a single user.
-
-        Returns:
-            np.ndarray of shape (len(candidates),) with click probabilities
-        """
+        """Predicted probability for arbitrary (user, item) pairs."""
         self.model.eval()
-        all_scores = []
+        out = []
+        for start in range(0, len(users), batch_size):
+            u = torch.tensor(np.asarray(users[start: start + batch_size]), dtype=torch.long, device=self.device)
+            i = torch.tensor(np.asarray(items[start: start + batch_size]), dtype=torch.long, device=self.device)
+            out.append(self.model(u, i).float().cpu().numpy())
+        return np.concatenate(out) if out else np.array([], dtype=np.float32)
 
-        for start in range(0, len(candidates), batch_size):
-            batch_items = candidates[start: start + batch_size]
-            users = torch.LongTensor([user_idx] * len(batch_items)).to(self.device)
-            items = torch.LongTensor(batch_items).to(self.device)
-            scores = self.model(users, items).cpu().numpy()
-            all_scores.append(scores)
+    def score_candidates(self, user_idx: int, candidates: list[int]) -> np.ndarray:
+        """Score a list of candidate items for a single user."""
+        items = np.asarray(candidates, dtype=np.int64)
+        return self.score_pairs(np.full(len(items), user_idx), items)
 
-        return np.concatenate(all_scores)
-
-    def recommend_from_candidates(
-        self,
-        user_idx: int,
-        candidates: list[int],
-        k: int = 10,
-    ) -> list[int]:
-        """
-        Re-rank candidates and return top-K recommendations.
-
-        Args:
-            user_idx:   user to recommend for
-            candidates: pre-filtered candidate item indices
-            k:          final list size
-
-        Returns:
-            List of top-K item_idx sorted by predicted click probability
-        """
+    def recommend_from_candidates(self, user_idx: int, candidates: list[int], k: int | None = 10) -> list[int]:
+        """Re-rank one user's candidates and return the top-K (k=None → all, re-ranked)."""
         if not candidates:
             return []
         scores = self.score_candidates(user_idx, candidates)
-        ranked = sorted(zip(candidates, scores), key=lambda x: x[1], reverse=True)
-        return [item for item, _ in ranked[:k]]
+        order = np.argsort(-scores, kind="stable")
+        if k is not None:
+            order = order[:k]
+        return [candidates[j] for j in order]
 
     def recommend_all(
         self,
         candidates_per_user: dict[int, list[int]],
-        k: int = 10,
+        k: int | None = 10,
         verbose: bool = True,
     ) -> dict[int, list[int]]:
         """
-        Generate top-K recommendations for all users from pre-generated candidates.
+        Re-rank pre-generated candidates for all users in one batched pass.
 
         Args:
             candidates_per_user: {user_idx: [candidate item_idx]}
-            k: final list size
+            k: final list size (None = return the whole candidate list re-ranked)
 
         Returns:
             {user_idx: [top-K item_idx]}
         """
-        recommendations = {}
         users = list(candidates_per_user.keys())
-        iterator = tqdm(users, desc=f"[NeuMF] Scoring candidates (K={k})") \
-                   if verbose else users
+        lens = np.array([len(candidates_per_user[u]) for u in users])
+        flat_u = np.repeat(np.array(users, dtype=np.int64), lens)
+        flat_i = np.concatenate([np.asarray(candidates_per_user[u], dtype=np.int64) for u in users]) \
+                 if users else np.array([], dtype=np.int64)
+        if verbose:
+            print(f"[NeuMF] Scoring {len(flat_u):,} (user, candidate) pairs ...")
+        scores = self.score_pairs(flat_u, flat_i)
 
-        for u in iterator:
-            recommendations[u] = self.recommend_from_candidates(
-                u, candidates_per_user[u], k=k
-            )
+        recs, offset = {}, 0
+        for u, n in zip(users, lens):
+            sc, it = scores[offset: offset + n], flat_i[offset: offset + n]
+            order = np.argsort(-sc, kind="stable")
+            if k is not None:
+                order = order[:k]
+            recs[u] = it[order].tolist()
+            offset += n
+        return recs
 
-        return recommendations
+    @torch.no_grad()
+    def recommend_full_catalog(
+        self,
+        users: list[int],
+        user_history: dict[int, set[int]],
+        n_items: int,
+        k: int | None = 20,
+        user_batch: int = 256,
+    ) -> dict[int, list[int]]:
+        """
+        Score EVERY item for every user (NCF-only baseline), exclude seen items.
+
+        Returns:
+            {user_idx: ranked unseen items} (top-K, or the full ranking if k=None)
+        """
+        self.model.eval()
+        recs = {}
+        all_items = torch.arange(n_items, device=self.device)
+        for start in range(0, len(users), user_batch):
+            batch = users[start: start + user_batch]
+            u = torch.as_tensor(batch, device=self.device).repeat_interleave(n_items)
+            i = all_items.repeat(len(batch))
+            scores = self.model(u, i).view(len(batch), n_items).float().cpu().numpy()
+            for row, user in zip(scores, batch):
+                seen = user_history.get(user)
+                if seen:
+                    row[list(seen)] = -np.inf
+                n_valid = n_items - (len(seen) if seen else 0)
+                kk = n_valid if k is None else min(k, n_valid)
+                top = np.argpartition(-row, kk - 1)[:kk]
+                recs[user] = top[np.argsort(-row[top], kind="stable")].tolist()
+        return recs
+
+    def evaluate_logloss(self, labelled_df: pd.DataFrame) -> float:
+        """Logloss on a labelled pointwise set (see MovieLensLoader.build_pointwise_eval_set)."""
+        from src.evaluation.metrics import log_loss
+        p = self.score_pairs(labelled_df["user_idx"].values, labelled_df["item_idx"].values)
+        return log_loss(labelled_df["label"].values, p)
 
     # ------------------------------------------------------------------
     # Persistence
@@ -327,6 +396,8 @@ class NCFTrainer:
 
     def save(self, path: str) -> None:
         """Save model weights to disk."""
+        from pathlib import Path
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         torch.save(self.model.state_dict(), path)
         print(f"[NeuMF] Model saved → {path}")
 
@@ -335,3 +406,36 @@ class NCFTrainer:
         self.model.load_state_dict(torch.load(path, map_location=self.device))
         self.model.to(self.device)
         print(f"[NeuMF] Model loaded ← {path}")
+
+
+# ---------------------------------------------------------------------------
+# Validation helper (early stopping)
+# ---------------------------------------------------------------------------
+
+def make_ranking_val_fn(
+    trainer: NCFTrainer,
+    val_items: dict[int, set[int]],
+    user_history: dict[int, set[int]],
+    n_items: int,
+    n_users: int = 1000,
+    k: int = 10,
+    seed: int = 42,
+) -> Callable[[], float]:
+    """
+    Build a function that returns NDCG@k on the VALIDATION split for a fixed
+    random sample of users (full-catalog ranking, train items excluded).
+    Used for early stopping, so that the TEST split is never looked at
+    while choosing the number of epochs.
+    """
+    from src.evaluation.metrics import ndcg_at_k
+
+    rng = np.random.default_rng(seed)
+    users = [u for u, rel in val_items.items() if rel]
+    if len(users) > n_users:
+        users = rng.choice(users, size=n_users, replace=False).tolist()
+
+    def val_fn() -> float:
+        recs = trainer.recommend_full_catalog(users, user_history, n_items, k=k)
+        return float(np.mean([ndcg_at_k(recs[u], val_items[u], k) for u in users]))
+
+    return val_fn
