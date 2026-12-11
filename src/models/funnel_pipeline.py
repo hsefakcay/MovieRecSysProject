@@ -33,8 +33,11 @@ class TwoStageFunnelPipeline:
         svd_gen:         SVDCandidateGenerator instance
         cbf_gen:         ContentBasedCandidateGenerator instance
         ncf_trainer:     NCFTrainer instance
-        top_n:           Stage 1 candidate pool size (per model)
-        max_candidates:  Max size of merged Stage 1 pool (union)
+        top_n:           TOTAL Stage 1 candidate budget N handed to Stage 2.
+                         Each generator proposes N items and the round-robin
+                         union keeps N of them (≈ N/2 from each source), so
+                         the funnel is compared with SVD@N / CBF@N at the SAME N.
+        max_candidates:  deprecated alias; defaults to top_n
         top_k:           Final recommendation list size
     """
 
@@ -44,14 +47,14 @@ class TwoStageFunnelPipeline:
         cbf_gen: ContentBasedCandidateGenerator,
         ncf_trainer: NCFTrainer,
         top_n: int = 100,
-        max_candidates: int = 200,
+        max_candidates: int | None = None,
         top_k: int = 10,
     ):
         self.svd_gen       = svd_gen
         self.cbf_gen       = cbf_gen
         self.ncf_trainer   = ncf_trainer
         self.top_n         = top_n
-        self.max_candidates = max_candidates
+        self.max_candidates = max_candidates or top_n
         self.top_k         = top_k
 
         # Populated after fit()
@@ -107,6 +110,7 @@ class TwoStageFunnelPipeline:
         candidates: dict[int, list[int]] = None,
         k: int = None,
         verbose: bool = True,
+        full_ranking: bool = False,
     ) -> dict[int, list[int]]:
         """
         Run Stage 2: re-rank candidates with NeuMF and return top-K lists.
@@ -114,12 +118,13 @@ class TwoStageFunnelPipeline:
         Args:
             candidates: merged candidate dict (uses self.merged_candidates if None)
             k: final list size (uses self.top_k if None)
+            full_ranking: return ALL N candidates re-ranked (needed for AUC)
 
         Returns:
             {user_idx: [top-K item_idx]}
         """
         candidates = candidates or self.merged_candidates
-        k = k or self.top_k
+        k = None if full_ranking else (k or self.top_k)
 
         if verbose:
             print("\n[Funnel] Stage 2 — NeuMF Ranking")
@@ -182,6 +187,7 @@ class TwoStageFunnelPipeline:
         test_items: dict[int, set[int]],
         K_list: list[int] = None,
         n_items: int = None,
+        user_history: dict[int, set[int]] = None,
     ) -> pd.DataFrame:
         """
         Evaluate Stage 2 ranking quality (Precision, Recall, NDCG, mAP, AUC).
@@ -190,4 +196,4 @@ class TwoStageFunnelPipeline:
             pd.DataFrame indexed by K.
         """
         K_list = K_list or [5, 10, 20]
-        return evaluate_ranking(recommendations, test_items, K_list, n_items)
+        return evaluate_ranking(recommendations, test_items, K_list, n_items, user_history)

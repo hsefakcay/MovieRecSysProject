@@ -94,37 +94,63 @@ class SVDCandidateGenerator:
         )
         self._trainset = data.build_full_trainset()
         self.model.fit(self._trainset)
+
+        # Map our 0-indexed item ids → surprise's internal ids so that we can
+        # score ALL items for a user with one vectorised dot product.
+        ts = self._trainset
+        self._item_inner = np.array([ts.to_inner_iid(i) for i in self._all_items])
+        self._user_inner = {u: ts.to_inner_uid(u) for u in train_df["user_idx"].unique()}
         print(f"[SVD] Trained — {self._n_items} items, {train_df['user_idx'].nunique()} users")
 
     # ------------------------------------------------------------------
     # Candidate generation
     # ------------------------------------------------------------------
 
+    def score_all_items(self, user_idx: int) -> tuple[np.ndarray, np.ndarray]:
+        """
+        Predicted rating for every training item, vectorised:
+            r_hat(u, i) = mu + b_u + b_i + p_u . q_i
+        (the same formula surprise uses, but without clipping to [1, 5] —
+        clipping creates many ties at 5.0 which makes the top-N order arbitrary).
+
+        Returns:
+            (item_idx array, score array)
+        """
+        m = self.model
+        mu = self._trainset.global_mean
+        inner_i = self._item_inner
+        if user_idx in self._user_inner:
+            iu = self._user_inner[user_idx]
+            scores = mu + m.bu[iu] + m.bi[inner_i] + m.qi[inner_i] @ m.pu[iu]
+        else:  # unknown user → item bias only
+            scores = mu + m.bi[inner_i]
+        return self._all_items, scores
+
     def get_candidates(
         self,
         user_idx: int,
         seen_items: set[int] = None,
-        top_n: int = 100,
+        top_n: int | None = 100,
     ) -> list[int]:
         """
-        Predict ratings for all unseen items and return top-N as candidates.
+        Score all unseen items and return the top-N as candidates.
 
         Args:
             user_idx:   0-indexed user
             seen_items: items already seen by the user (excluded from candidates)
-            top_n:      candidate pool size
+            top_n:      candidate pool size (None = full ranking)
 
         Returns:
             List of item_idx values sorted by predicted rating (descending)
         """
-        seen = seen_items or set()
-        candidate_items = [i for i in self._all_items if i not in seen]
-
-        predictions = [(item, self.model.predict(user_idx, item).est)
-                       for item in candidate_items]
-        predictions.sort(key=lambda x: x[1], reverse=True)
-
-        return [item for item, _ in predictions[:top_n]]
+        items, scores = self.score_all_items(user_idx)
+        if seen_items:
+            mask = np.isin(items, np.fromiter(seen_items, dtype=np.int64))
+            items, scores = items[~mask], scores[~mask]
+        order = np.argsort(-scores, kind="stable")
+        if top_n is not None:
+            order = order[:top_n]
+        return items[order].tolist()
 
     def get_all_candidates(
         self,

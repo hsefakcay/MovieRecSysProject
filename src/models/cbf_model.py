@@ -67,12 +67,12 @@ class ContentBasedCandidateGenerator:
         profiles = np.zeros((n_users, n_genres), dtype=np.float32)
         rating_sums = np.zeros(n_users, dtype=np.float32)
 
-        for _, row in train_df.iterrows():
-            u  = int(row["user_idx"])
-            it = int(row["item_idx"])
-            r  = float(row["rating"])
-            profiles[u] += r * self.item_genre_matrix[it]  # already L2-normed
-            rating_sums[u] += r
+        # Vectorised version of: for each rating, profiles[u] += r * genres[i]
+        u = train_df["user_idx"].values
+        it = train_df["item_idx"].values
+        r = train_df["rating"].values.astype(np.float32)
+        np.add.at(profiles, u, r[:, None] * self.item_genre_matrix[it])
+        np.add.at(rating_sums, u, r)
 
         nz = rating_sums > 0
         profiles[nz] /= rating_sums[nz, np.newaxis]
@@ -153,16 +153,21 @@ class ContentBasedCandidateGenerator:
     def union_candidates(
         svd_candidates: dict[int, list[int]],
         cbf_candidates: dict[int, list[int]],
-        max_candidates: int = 200,
+        max_candidates: int = 100,
     ) -> dict[int, list[int]]:
         """
-        Merge SVD and CBF candidate lists via union.
-        SVD items are ranked first (higher signal), CBF fills remaining slots.
+        Merge SVD and CBF candidate lists with an EQUAL budget (round-robin).
 
-        Args:
-            svd_candidates: {user_idx: [item_idx]}
-            cbf_candidates: {user_idx: [item_idx]}
-            max_candidates: max pool size after union
+        Items are taken alternately: SVD#1, CBF#1, SVD#2, CBF#2, ... skipping
+        duplicates, until `max_candidates` items are collected.
+
+        Why round-robin and not "SVD first, then CBF"?
+          With concatenation, the first N items of the merged list are simply
+          SVD's top-N, so for any N <= len(SVD list) "Merged" == "SVD" and CBF
+          contributes nothing. Round-robin guarantees that a merged pool of
+          size N contains ~N/2 items from each source, so Merged@N can be
+          compared fairly with SVD@N and CBF@N (same candidate budget N).
+          Any prefix of the merged list is itself a fair merge of size len(prefix).
 
         Returns:
             {user_idx: [merged item_idx list (up to max_candidates)]}
@@ -171,12 +176,16 @@ class ContentBasedCandidateGenerator:
         all_users = set(svd_candidates.keys()) | set(cbf_candidates.keys())
 
         for u in all_users:
-            seen_set = set()
-            combined = []
-            for item in (svd_candidates.get(u, []) + cbf_candidates.get(u, [])):
-                if item not in seen_set:
-                    seen_set.add(item)
-                    combined.append(item)
+            a = svd_candidates.get(u, [])
+            b = cbf_candidates.get(u, [])
+            seen_set, combined = set(), []
+            for i in range(max(len(a), len(b))):
+                for src in (a, b):
+                    if i < len(src) and src[i] not in seen_set:
+                        seen_set.add(src[i])
+                        combined.append(src[i])
+                        if len(combined) >= max_candidates:
+                            break
                 if len(combined) >= max_candidates:
                     break
             merged[u] = combined
