@@ -318,21 +318,27 @@ python -m src.models.funnel_pipeline --config experiments/config.yaml
 
 > Results will be updated as experiments are completed.
 
-### Stage 1 — Candidate Coverage (Recall@N)
+### Stage 1 — Candidate Coverage (Recall@N, relevant = rating ≥ 4)
 
 | Method | Recall@50 | Recall@100 | Recall@200 |
 |--------|-----------|------------|------------|
-| SVD | — | — | — |
-| CBF | — | — | — |
-| SVD + CBF (Union) | — | — | — |
+| SVD | 0.0885 | 0.1405 | 0.2222 |
+| CBF | 0.0442 | 0.0809 | 0.1374 |
+| SVD + CBF (round-robin, same N) | 0.0775 | 0.1303 | 0.2140 |
+| Popularity | **0.1692** | **0.2609** | **0.3872** |
 
-### Stage 2 — Ranking Quality
+### Stage 2 — Ranking Quality (K = 10, 5,741 test users)
 
-| Model | P@10 | R@10 | NDCG@10 | mAP | AUC |
-|-------|------|------|---------|-----|-----|
-| SVD-only (Baseline A) | — | — | — | — | — |
-| NCF-only (Baseline B) | — | — | — | — | — |
-| **Two-Stage Funnel** | — | — | — | — | — |
+| Model | P@10 | R@10 | NDCG@10 | MAP@10 | AUC |
+|-------|------|------|---------|--------|-----|
+| Popularity (Baseline 0) | 0.0424 | 0.0489 | 0.0560 | 0.0265 | 0.8455 |
+| SVD-only (Baseline A) | 0.0250 | 0.0283 | 0.0335 | 0.0151 | 0.7066 |
+| NCF-only (Baseline B) | **0.0522** | **0.0678** | **0.0730** | **0.0363** | **0.8951** |
+| Two-Stage Funnel (N=100) | 0.0446 | 0.0552 | 0.0624 | 0.0304 | 0.5514* |
+
+\* Funnel AUC is computed over the whole catalog: movies not retrieved in Stage 1 are tied at the bottom,
+so it mainly reflects the Stage 1 recall ceiling. NeuMF test Logloss: 0.2394 (best epoch 10, early stopping).
+Funnel NDCG@10 vs N: 0.0572 (N=50), 0.0623 (N=100), 0.0671 (N=200).
 
 ---
 
