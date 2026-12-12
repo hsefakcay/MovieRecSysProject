@@ -1,0 +1,513 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{./}}
+
+\begin{document}
+
+\title{A Two-Stage Funnel Recommendation Architecture: Integrating Candidate Generation with Deep Learning Scoring on the MovieLens Dataset\\[4pt]
+\large Intermediate Report}
+
+\author{\IEEEauthorblockN{H\"useyin Sefa Ak\c{c}ay}
+\IEEEauthorblockA{Department of Computer Engineering, MSc Program\\
+Atat\"urk University, Erzurum, Turkey\\
+Student ID: 26040201005\\
+Code: \url{https://github.com/hsefakcay/MovieRecSysProject}}}
+
+\maketitle
+
+% ---------------------------------------------------------------------------
+\begin{abstract}
+Industrial recommender systems split recommendation into a cheap retrieval
+stage that narrows a large catalog to a few hundred candidates and an
+expressive ranking stage that scores only those candidates. This report
+presents the implementation and first evaluation of such a two-stage funnel on
+MovieLens~1M. Stage~1 combines Matrix Factorization (SVD) and genre-based
+Content-Based Filtering (CBF) to produce a Top-$N$ candidate pool; Stage~2
+re-ranks the pool with Neural Matrix Factorization (NeuMF) trained with
+negative sampling and binary cross-entropy. Using a per-user temporal split
+and relevance defined as rating~$\geq 4$, the funnel ($N{=}100$) reaches
+NDCG@10~$=0.0624$, clearly above SVD-only ($0.0335$) and a popularity
+baseline ($0.0560$), but below NeuMF ranking the full catalog ($0.0730$).
+Our analysis shows that the gap is caused by Stage~1: SVD+CBF retrieves only
+13\% of the relevant test items at $N{=}100$, whereas a simple popularity
+retriever covers 26\%. A diagnostic run in which Stage~1 is replaced by a
+stronger retriever closes the gap while scoring roughly 35$\times$ fewer
+user--item pairs. Based on this limitation, we propose a Two-Tower neural
+retriever as the improvement for the final stage of the project.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Recommender systems, funnel architecture, candidate generation, neural
+collaborative filtering, matrix factorization, two-tower retrieval
+\end{IEEEkeywords}
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+
+Platforms such as YouTube, Netflix and Amazon must choose a handful of items
+for each user out of catalogs with millions of entries, under strict latency
+limits. Scoring every item with a deep model is too expensive, while cheap
+linear models are not expressive enough to produce the final ranking. The
+standard industrial answer is a \emph{funnel architecture}~\cite{covington2016}:
+a fast \emph{candidate generation} stage reduces the catalog to a small pool
+and a slower \emph{ranking} stage orders only that pool.
+
+This project builds a complete, reproducible simulation of a two-stage funnel
+on MovieLens~1M~\cite{harper2015}. Stage~1 uses SVD~\cite{koren2009} and
+genre-based content filtering; Stage~2 uses NeuMF~\cite{he2017}. The project
+asks three questions:
+\begin{enumerate}
+  \item How much of the relevant content does each Stage~1 method keep
+        (Recall@$N$)?
+  \item How close does the funnel come to a deep model that ranks the full
+        catalog, and at what computational cost?
+  \item Where does the funnel lose quality, and how can it be improved?
+\end{enumerate}
+
+Compared with the proposal, this report adds a popularity baseline, a
+validation-based early-stopping protocol, a corrected candidate-merging
+strategy and an analysis that identifies Stage~1 recall as the main
+bottleneck. These findings motivate the improvement planned for the final
+report (Section~\ref{sec:improvement}).
+
+% ---------------------------------------------------------------------------
+\section{Related Work}
+
+\textbf{Matrix factorization.} Latent factor models represent users and items
+as low-dimensional vectors whose inner product, together with user and item
+biases, approximates the rating~\cite{koren2009}. SVD-style models were
+central to the Netflix Prize and remain strong, cheap retrievers, but they are
+trained to minimize rating error (RMSE), which is not the same objective as
+ranking relevant items at the top~\cite{cremonesi2010}.
+
+\textbf{Content-based filtering.} CBF builds a user profile from the features
+of consumed items (here, genres) and recommends similar items~\cite{lops2011}.
+It does not need collaborative signal and therefore helps with new items, but
+coarse features such as genres limit its precision.
+
+\textbf{Neural collaborative filtering.} He et al.~\cite{he2017} replace the
+fixed inner product with learned functions: Generalized Matrix Factorization
+(GMF) and a Multi-Layer Perceptron (MLP), fused in NeuMF and trained on
+implicit feedback with negative sampling and BCE loss. Rendle et
+al.~\cite{rendle2020} later showed that a well-tuned dot product can match
+MLP-based scoring, which makes careful baselines and evaluation protocols
+important.
+
+\textbf{Multi-stage recommendation.} Covington et al.~\cite{covington2016}
+describe YouTube's two-stage system with a neural retrieval network and a
+separate ranking network. Two-Tower models~\cite{yi2019} encode users and
+items independently, so item embeddings can be indexed for approximate
+nearest-neighbor search; Yi et al. train them with in-batch softmax and a
+sampling-bias (log-$Q$) correction. Our project follows this design space and
+uses it for the planned improvement.
+
+% ---------------------------------------------------------------------------
+\section{Proposed Work}
+
+\subsection{Dataset and Exploratory Analysis}
+
+MovieLens~1M~\cite{harper2015} contains 1,000,209 ratings (1--5 stars) from
+6,040 users on 3,706 movies, collected between April 2000 and February 2003.
+The user--item matrix is 95.53\% sparse. Metadata includes movie genres
+(18 binary labels) and release year, and user gender, age group and occupation.
+
+\textbf{User behavior.} Every user has at least 20 ratings; the median user
+has 96 and the mean is 166, with a maximum of 2,314, so activity is heavily
+skewed (Fig.~\ref{fig:ratings}, right). 71.7\% of the users are male. Ratings
+are concentrated on 3 and 4 (Fig.~\ref{fig:ratings}, left); the average rating
+is 3.58 and 57.5\% of all ratings are $\geq 4$, so the relevance threshold of
+Eq.~\ref{eq:label} keeps the classes roughly balanced.
+
+\textbf{Interaction patterns.} Activity over time is very uneven
+(Fig.~\ref{fig:temporal}): 90.5\% of all ratings were given in 2000 and
+29\% in November 2000 alone. A global cut-off date would therefore leave
+almost no test data, which is why we split each user's history in time
+separately (Section~\ref{sec:protocol}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_rating_dist.png}
+  \caption{Left: distribution of rating values. Right: number of ratings per
+  user (users sorted by activity); the median user has 96 ratings.}
+  \label{fig:ratings}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_temporal.png}
+  \caption{Number of ratings per month. Most of the data was collected in
+  the second half of 2000.}
+  \label{fig:temporal}
+\end{figure}
+
+\textbf{Item characteristics.} Popularity follows a long-tail distribution
+(Fig.~\ref{fig:pop}): the top 20\% of the movies receive 65.2\% of all
+ratings, the median movie has 124 ratings and 446 movies have fewer than 10.
+This skew is important for the results: a non-personalized popularity ranking
+is a strong baseline, and models that ignore it waste their top slots on
+obscure items.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_item_popularity.png}
+  \caption{Item popularity. Left: the 50 most-rated movies. Right: all movies
+  on a log scale; the top 20\% of movies account for 65.2\% of ratings.}
+  \label{fig:pop}
+\end{figure}
+
+\subsection{Problem Formulation and Evaluation Protocol}
+\label{sec:protocol}
+
+Let $\mathcal{U}$ be the users and $\mathcal{I}$ the items. As in the
+proposal, explicit ratings are converted into binary relevance labels:
+\begin{equation}
+  y_{u,i} = \begin{cases} 1, & r_{u,i} \geq 4\\ 0, & \text{otherwise.}\end{cases}
+  \label{eq:label}
+\end{equation}
+The task is to produce, for each user, a ranked list of $K$ movies the user
+has not rated before, such that relevant movies appear near the top.
+
+\textbf{Temporal split.} To avoid information leakage from the future, each
+user's ratings are sorted by timestamp and split 80/10/10 into train,
+validation and test (805,443 / 97,383 / 97,383 ratings). The validation part
+is used only for early stopping; at test time, items the user rated in train
+or validation are removed from all candidate lists.
+
+\textbf{Test set.} A test item counts as relevant if its rating is $\geq 4$.
+49,893 of the 97,383 test ratings are relevant, spread over 5,741 users with
+at least one relevant test item; only these users are evaluated.
+
+\textbf{Metrics.} Stage~1 is measured by Recall@$N$, the share of a user's
+relevant test items that appear in the candidate pool. Final lists are
+measured by Precision@$K$, Recall@$K$, NDCG@$K$ and MAP@$K$ (average precision
+normalized by $\min(|\text{rel}_u|, K)$) for $K \in \{5,10,20\}$, and by AUC
+computed exactly with the Wilcoxon--Mann--Whitney statistic over all unseen
+items (items not present in a ranked list are treated as tied). For NeuMF we
+additionally report Logloss on a labelled test set containing every test
+rating (label from Eq.~\ref{eq:label}) and four random unobserved items per
+rating (label 0), and for SVD the rating errors RMSE and MAE.
+
+\subsection{System Architecture}
+
+Fig.~\ref{fig:arch} summarizes the pipeline.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=0.8cm, inner sep=3pt},
+  arr/.style={-{Stealth[length=2mm]}, thick}]
+  \node[box, minimum width=1.6cm] (cat) {Catalog\\3,706 items};
+  \node[box, right=0.55cm of cat, yshift=0.55cm, minimum width=1.6cm] (svd) {SVD\\Top-$N$};
+  \node[box, right=0.55cm of cat, yshift=-0.55cm, minimum width=1.6cm] (cbf) {Genre CBF\\Top-$N$};
+  \node[box, right=0.45cm of svd, yshift=-0.55cm, minimum width=1.4cm] (mrg) {Round-\\robin\\merge};
+  \node[box, right=0.45cm of mrg, minimum width=1.4cm] (ncf) {NeuMF\\(GMF+MLP)};
+  \node[box, right=0.45cm of ncf, minimum width=1.0cm] (out) {Top-$K$\\list};
+  \draw[arr] (cat.east) -- ++(0.2,0) |- (svd.west);
+  \draw[arr] (cat.east) -- ++(0.2,0) |- (cbf.west);
+  \draw[arr] (svd.east) -| ([xshift=-0.2cm]mrg.west) -- (mrg.west);
+  \draw[arr] (cbf.east) -| ([xshift=-0.2cm]mrg.west) -- (mrg.west);
+  \draw[arr] (mrg) -- node[above]{$N$} (ncf);
+  \draw[arr] (ncf) -- (out);
+  \node[draw, dashed, rounded corners, fit=(svd)(cbf)(mrg), inner sep=4pt,
+        label={[font=\scriptsize]above:Stage 1: retrieval}] {};
+  \node[draw, dashed, rounded corners, fit=(ncf), inner sep=4pt,
+        label={[font=\scriptsize]above:Stage 2: ranking}] {};
+\end{tikzpicture}
+\caption{Two-stage funnel. Stage~1 keeps $N$ candidates per user; Stage~2
+scores only those $N$ items.}
+\label{fig:arch}
+\end{figure}
+
+\textbf{Stage 1a: SVD.} Biased matrix factorization~\cite{koren2009} with
+100 factors, trained for 20 epochs with SGD (learning rate 0.005,
+regularization 0.02) on the training ratings:
+\begin{equation}
+  \hat{r}_{u,i} = \mu + b_u + b_i + \mathbf{p}_u^{\top}\mathbf{q}_i.
+\end{equation}
+For retrieval, $\hat{r}_{u,i}$ is computed for all items with one vectorized
+product and the $N$ highest-scoring unseen items are kept. Scores are not
+clipped to $[1,5]$, because clipping creates many ties at 5.
+
+\textbf{Stage 1b: genre CBF.} Each movie is a binary vector over 18 genres. A
+user profile is the rating-weighted, L2-normalized sum of the genre vectors of
+the movies in the user's training history; candidates are the unseen movies
+with the highest cosine similarity to the profile.
+
+\textbf{Merging.} The two lists are interleaved in round-robin order
+(SVD$_1$, CBF$_1$, SVD$_2$, \ldots), skipping duplicates, until $N$ items are
+collected. The total budget $N$ is therefore the same as for a single
+retriever, which keeps the comparison fair. (An earlier version simply
+appended the CBF list to the SVD list and truncated it, which made the merged
+pool identical to the SVD pool.)
+
+\textbf{Stage 2: NeuMF.} NeuMF~\cite{he2017} fuses a GMF branch (embedding size
+64) and an MLP branch (layers 256--128--64--32, ReLU, dropout 0.2); the
+concatenated outputs pass through a linear layer and a sigmoid, giving
+$\hat{y}_{u,i} \in (0,1)$. The model has 1.91\,M parameters and is trained
+with BCE loss:
+\begin{equation}
+  \mathcal{L} = -\!\!\sum_{(u,i)\in\mathcal{D}}\!\! y_{u,i}\log\hat{y}_{u,i} + (1-y_{u,i})\log(1-\hat{y}_{u,i}).
+\end{equation}
+The training set $\mathcal{D}$ contains (i) every training rating, labelled by
+Eq.~\ref{eq:label}, so movies rated below 4 act as explicit negatives, and
+(ii) four unobserved movies per positive, re-sampled at every epoch (4:1
+negative sampling as in the proposal). We use Adam (learning rate $10^{-3}$,
+weight decay $10^{-5}$) and batch size 2,048 for at most 20 epochs. After each
+epoch, NDCG@10 is measured on the validation split for a fixed sample of
+1,000 users; training stops after 3 epochs without improvement and the best
+weights are restored. The test split is never used for model selection.
+
+\subsection{Baselines}
+
+\begin{itemize}
+  \item \textbf{Popularity (Baseline 0):} ranks unseen movies by their number
+        of training ratings; a non-personalized sanity check.
+  \item \textbf{SVD-only (Baseline A):} SVD ranks the full catalog.
+  \item \textbf{NCF-only (Baseline B):} NeuMF scores all unseen movies; this
+        is the quality upper bound of the funnel at the highest cost.
+  \item \textbf{Two-stage funnel (proposed):} SVD+CBF retrieves $N{=}100$
+        candidates and NeuMF re-ranks them.
+\end{itemize}
+The funnel and NCF-only use the same trained NeuMF model, so the difference
+between them is caused by Stage~1 alone.
+
+\textbf{Implementation.} The system is written in Python with PyTorch
+(NeuMF), scikit-surprise (SVD), NumPy and pandas, and is organized as
+reusable modules (data loading, models, metrics) plus one notebook per
+experiment. All random seeds are fixed (42). Development follows a GitHub
+Flow branching strategy with one short-lived branch and pull request per
+change. The source code, notebooks and full commit history are available at
+\url{https://github.com/hsefakcay/MovieRecSysProject}.
+
+% ---------------------------------------------------------------------------
+\section{Experimental Results}
+
+\subsection{Stage 1: Candidate Coverage}
+
+Table~\ref{tab:stage1} and Fig.~\ref{fig:stage1} show Recall@$N$. SVD keeps
+14.0\% of the relevant test items at $N{=}100$ and CBF only 8.1\%. Because
+CBF is weaker, giving it half of the budget slightly lowers recall
+(13.0\%). The most striking result is that the non-personalized popularity
+list covers almost twice as many relevant items as SVD (26.1\%).
+
+The reason is the training objective. SVD is optimized for RMSE: it predicts
+\emph{how much} a user would like a movie, not \emph{whether} the user will
+watch it. High predicted ratings often go to rarely rated movies with few,
+very positive ratings, while the test items are dominated by popular movies
+(Fig.~\ref{fig:pop}). SVD's rating accuracy is nonetheless good
+(RMSE~0.8996, MAE~0.7049 on the test ratings), which confirms that rating
+accuracy and ranking quality are different goals~\cite{cremonesi2010}.
+
+\begin{table}[t]
+\caption{Stage 1 candidate coverage (Recall@$N$, relevant = rating $\geq 4$).}
+\label{tab:stage1}
+\centering
+\begin{tabular}{lccc}
+\toprule
+Method & $N{=}50$ & $N{=}100$ & $N{=}200$ \\
+\midrule
+SVD & 0.0885 & 0.1405 & 0.2222 \\
+Genre CBF & 0.0442 & 0.0809 & 0.1374 \\
+SVD + CBF (round-robin) & 0.0775 & 0.1303 & 0.2140 \\
+Popularity & \textbf{0.1692} & \textbf{0.2609} & \textbf{0.3872} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_stage1_comparison.png}
+  \caption{Stage 1 Recall@$N$ for different candidate pool sizes.}
+  \label{fig:stage1}
+\end{figure}
+
+\subsection{Stage 2: NeuMF Training}
+
+Fig.~\ref{fig:loss} shows a training run. The training loss falls steadily,
+while validation NDCG@10 peaks and then fluctuates; early stopping keeps the
+best epoch. Across our runs the best epoch varied between 7 and 10 (the model
+used in Table~\ref{tab:main} stopped at epoch 10), which shows that results
+should be averaged over several seeds in the final report. The final model
+reaches a test Logloss of 0.2394.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_ncf_loss.png}
+  \caption{NeuMF training loss and validation NDCG@10 per epoch; the dashed
+  line marks the restored best epoch.}
+  \label{fig:loss}
+\end{figure}
+
+\subsection{Ranking Quality}
+
+Table~\ref{tab:main} and Fig.~\ref{fig:main} compare all systems at $K{=}10$
+on the 5,741 test users.
+
+\begin{table*}[t]
+\caption{Ranking quality on the test split ($K{=}10$; 5,741 users; relevant = rating $\geq 4$). Best value in bold.}
+\label{tab:main}
+\centering
+\begin{tabular}{llccccc}
+\toprule
+Model & Items scored per user & P@10 & R@10 & NDCG@10 & MAP@10 & AUC \\
+\midrule
+Popularity (Baseline 0) & -- (precomputed) & 0.0424 & 0.0489 & 0.0560 & 0.0265 & 0.8455 \\
+SVD-only (Baseline A) & full catalog & 0.0250 & 0.0283 & 0.0335 & 0.0151 & 0.7066 \\
+NCF-only (Baseline B) & full catalog ($\approx$3,500) & \textbf{0.0522} & \textbf{0.0678} & \textbf{0.0730} & \textbf{0.0363} & \textbf{0.8951} \\
+Two-stage funnel, $N{=}100$ & 100 & 0.0446 & 0.0552 & 0.0624 & 0.0304 & 0.5514$^{*}$ \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize $^{*}$AUC over all unseen items: movies outside the 100 candidates are tied at the bottom, so this value mainly reflects Stage 1 recall.}
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.9\textwidth]{fig_final_comparison.png}
+  \caption{Precision, Recall and NDCG at $K{=}10$ for all systems.}
+  \label{fig:main}
+\end{figure*}
+
+Three observations follow.
+
+\textbf{(1) Deep ranking pays off.} NeuMF over the full catalog is the best
+model on every metric and more than doubles the NDCG@10 of SVD-only
+($0.0730$ vs.\ $0.0335$).
+
+\textbf{(2) The funnel is useful but loses quality.} With 100 candidates the
+funnel improves on SVD-only by 86\% (NDCG@10) and also beats the popularity
+baseline, while scoring about 35$\times$ fewer items than NCF-only. However,
+it reaches only 85\% of the NDCG@10 of NCF-only. The full-catalog AUC
+(0.55) makes the reason visible: 87\% of the relevant items never enter the
+candidate pool, so Stage~2 cannot rank them, however good it is.
+
+\textbf{(3) Larger pools help, but slowly.} Increasing $N$ raises the
+funnel's NDCG@10 from 0.057 ($N{=}50$) to 0.062 ($N{=}100$) and 0.067
+($N{=}200$) (Fig.~\ref{fig:n}), still below the NCF-only line (0.073). This trade-off is the key design parameter of
+a funnel: a larger $N$ moves quality toward the upper bound but also moves
+cost toward it.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_funnel_vs_n.png}
+  \caption{Funnel NDCG@10 as a function of the candidate pool size $N$; the
+  dashed line is NCF-only (full catalog).}
+  \label{fig:n}
+\end{figure}
+
+\subsection{Diagnosis: Stage 1 Is the Bottleneck}
+\label{sec:improvement}
+
+To test whether the funnel idea or our particular retriever is responsible
+for the gap, we ran a diagnostic in which the same NeuMF ranker receives
+candidates from different Stage~1 sources ($N{=}100$, one checkpoint; in this
+run NCF-only reached NDCG@10~$=0.0720$):
+
+\begin{itemize}
+  \item SVD $\rightarrow$ NeuMF: 0.0655;
+  \item Popularity $\rightarrow$ NeuMF: 0.0730, i.e.\ equal to or slightly
+        above NCF-only, while NeuMF scoring for all test users took 0.17\,s
+        instead of 5.8\,s;
+  \item a first Two-Tower retriever (see below) $\rightarrow$ NeuMF: 0.0739.
+\end{itemize}
+These numbers are preliminary (a single run, and the Two-Tower epochs were not
+yet selected on the validation set), but they point in a clear direction: the
+two-stage design itself does not cost quality. With a retriever that has high
+recall, the funnel matches full-catalog ranking at a fraction of the cost.
+Its weakness in our system is the low recall of SVD+CBF.
+
+\textbf{Planned improvement: Two-Tower retrieval.} As announced in the
+project topic, we will add a Two-Tower model~\cite{yi2019} as a Stage~1
+source. The item tower encodes the movie ID, genres and release-year bucket;
+the user tower encodes the user ID, gender, age group and occupation; both
+output L2-normalized 64-dimensional embeddings. The model is trained with
+in-batch softmax (temperature 0.05) and log-$Q$ correction for popularity
+bias. In the preliminary probe it reached Recall@100~$=0.34$, compared with
+0.14 for SVD and 0.26 for popularity. Because the item embeddings are
+independent of the user, they can be indexed for approximate nearest-neighbor
+search, as foreseen in the proposal (``Two-Tower \& ANN''). Using metadata
+features also gives the model a path toward cold-start users and items.
+
+% ---------------------------------------------------------------------------
+\section{Conclusion and Future Work}
+
+We implemented a complete two-stage funnel on MovieLens~1M with a temporal,
+leakage-free evaluation protocol, relevance defined as rating~$\geq 4$,
+validation-based early stopping and four baselines. NeuMF clearly outperforms
+SVD, and the funnel retains 85\% of full-catalog ranking quality while scoring
+35$\times$ fewer items. The main limitation is Stage~1: SVD is trained for
+rating prediction and retrieves only 13--14\% of the relevant items, fewer
+than a popularity list. A diagnostic experiment shows that a stronger
+retriever lets the funnel match full-catalog NeuMF.
+
+For the final report we plan to:
+\begin{enumerate}
+  \item implement the Two-Tower retriever with validation-based early stopping
+        and evaluate it alone and combined with SVD and popularity;
+  \item analyze sparsity and cold-start behavior by grouping test users and
+        items by their number of training interactions;
+  \item report efficiency (items scored and wall-clock time per user) for all
+        systems, and repeat every experiment with three random seeds;
+  \item tune the main hyper-parameters (SVD factors, NeuMF embedding size,
+        number of negatives) on the validation split;
+  \item deliver an interactive demo that shows the candidates and the final
+        ranking for a selected user.
+\end{enumerate}
+
+% ---------------------------------------------------------------------------
+\begin{thebibliography}{9}
+
+\bibitem{covington2016}
+P.~Covington, J.~Adams, and E.~Sargin, ``Deep neural networks for YouTube
+recommendations,'' in \emph{Proc. 10th ACM Conf. Recommender Systems (RecSys)},
+2016, pp.~191--198.
+
+\bibitem{harper2015}
+F.~M. Harper and J.~A. Konstan, ``The MovieLens datasets: History and
+context,'' \emph{ACM Trans. Interactive Intelligent Systems}, vol.~5, no.~4,
+pp.~19:1--19:19, 2015.
+
+\bibitem{koren2009}
+Y.~Koren, R.~Bell, and C.~Volinsky, ``Matrix factorization techniques for
+recommender systems,'' \emph{Computer}, vol.~42, no.~8, pp.~30--37, 2009.
+
+\bibitem{he2017}
+X.~He, L.~Liao, H.~Zhang, L.~Nie, X.~Hu, and T.-S. Chua, ``Neural
+collaborative filtering,'' in \emph{Proc. 26th Int. Conf. World Wide Web
+(WWW)}, 2017, pp.~173--182.
+
+\bibitem{cremonesi2010}
+P.~Cremonesi, Y.~Koren, and R.~Turrin, ``Performance of recommender
+algorithms on top-N recommendation tasks,'' in \emph{Proc. 4th ACM Conf.
+Recommender Systems (RecSys)}, 2010, pp.~39--46.
+
+\bibitem{lops2011}
+P.~Lops, M.~de~Gemmis, and G.~Semeraro, ``Content-based recommender systems:
+State of the art and trends,'' in \emph{Recommender Systems Handbook},
+F.~Ricci \emph{et al.}, Eds. Boston, MA, USA: Springer, 2011, pp.~73--105.
+
+\bibitem{rendle2020}
+S.~Rendle, W.~Krichene, L.~Zhang, and J.~Anderson, ``Neural collaborative
+filtering vs. matrix factorization revisited,'' in \emph{Proc. 14th ACM Conf.
+Recommender Systems (RecSys)}, 2020, pp.~240--248.
+
+\bibitem{yi2019}
+X.~Yi, J.~Yang, L.~Hong, D.~Z. Cheng, L.~Heldt, A.~Kumthekar, Z.~Zhao, L.~Wei,
+and E.~Chi, ``Sampling-bias-corrected neural modeling for large corpus item
+recommendations,'' in \emph{Proc. 13th ACM Conf. Recommender Systems (RecSys)},
+2019, pp.~269--277.
+
+\end{thebibliography}
+
+\end{document}

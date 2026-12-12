@@ -37,3 +37,6 @@ experiments/results/*.csv
 *.pt
 *.pth
 *.pkl
+
+# Overleaf upload bundle (copies of main.tex + figures)
+reports/**/overleaf_upload.zip
