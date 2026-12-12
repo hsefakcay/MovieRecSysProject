@@ -352,25 +352,6 @@ Funnel NDCG@10 vs N: 0.0572 (N=50), 0.0623 (N=100), 0.0671 (N=200).
 | 23 Dec 2026 | Demo/Presentation + All Code Submission | 🔜 Upcoming |
 | 23–30 Dec 2026 | Live Demo/Presentation | 🔜 Upcoming |
 | 02 Jan 2027 | Final Report | 🔜 Upcoming |
-
-### Remaining work plan
-
-The intermediate report identified Stage 1 recall as the bottleneck of the funnel
-(SVD+CBF Recall@100 = 0.13). The remaining work is built around that finding.
-
-| Date | Branch | Work |
-|------|--------|------|
-| 13 Dec | `feat/two-tower-retrieval` | Two-Tower retriever (`src/models/two_tower.py`): ID + genre/year item tower, ID + demographics user tower, in-batch softmax with log-Q correction, early stopping on validation Recall@100 |
-| 14 Dec | `exp/two-tower-funnel` | `07_improvement_two_tower.ipynb`: Two-Tower alone, Two-Tower → NeuMF, Two-Tower + SVD / Popularity hybrids as ablations |
-| 15 Dec | `exp/cold-start` | Sparsity / cold-start analysis: metrics by user and item activity buckets |
-| 16 Dec | `exp/efficiency-robustness` | Items scored and wall-clock time per user for every system; all main results over 3 seeds |
-| 17 Dec | `exp/tuning` | Validation-based tuning of SVD factors, NeuMF embedding size and number of negatives |
-| 18–19 Dec | `feat/demo` | Streamlit demo: pick a user, see Stage 1 candidates and the final ranking |
-| 20–21 Dec | `docs/presentation` | Presentation slides |
-| 22 Dec | `chore/release` | Code cleanup, pinned `requirements.txt`, final README, `v1.0` tag |
-| 23 Dec | — | **Code submission + live demo** |
-| 24 Dec – 02 Jan | `docs/final-report` | Final report (IEEE), extending the intermediate report with the improvement results |
-
 ---
 
 ## 📚 References
