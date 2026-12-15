@@ -14,6 +14,17 @@ stage1:
     reg_all: 0.02
   cbf:
     feature: genres
+  two_tower:                  # improvement: neural retriever (Yi et al., 2019)
+    id_dim: 64
+    feat_dim: 16
+    hidden_dim: 128
+    out_dim: 64
+    dropout: 0.1
+    temperature: 0.05         # in-batch softmax temperature
+    lr: 0.001
+    batch_size: 1024
+    n_epochs: 30              # upper bound; early stopping on validation Recall@100
+    patience: 3
   top_n_candidates: 100       # TOTAL candidate budget N handed to Stage 2
   candidate_sizes: [50, 100, 200]
 
