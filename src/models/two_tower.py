@@ -317,6 +317,21 @@ class TwoTowerRetriever:
             print(f"[TwoTower] Candidates for {len(out):,} users (top_n={top_n})")
         return out
 
+    @torch.no_grad()
+    def score_candidates(self, pool: dict[int, list[int]]) -> dict[int, np.ndarray]:
+        """Retrieval score <u, v> for every (user, candidate) in the pool, in pool order."""
+        self.model.eval()
+        item_emb = self.all_item_embeddings()
+        users = list(pool)
+        out: dict[int, np.ndarray] = {}
+        for s in range(0, len(users), 1024):
+            ub = users[s:s + 1024]
+            ue = self._users(torch.as_tensor(ub, device=self.device))
+            for row, uid in enumerate(ub):
+                idx = torch.as_tensor(pool[uid], device=self.device)
+                out[uid] = (item_emb[idx] @ ue[row]).cpu().numpy()
+        return out
+
     def save(self, path: str) -> None:
         from pathlib import Path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
