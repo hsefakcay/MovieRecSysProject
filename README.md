@@ -41,6 +41,7 @@ This project implements a small-scale academic simulation of such a two-stage fu
 | **Stage 1** | Narrow the full 3,706-movie catalog to a Top-N candidate pool per user using fast retrieval models (SVD + CBF) |
 | **Stage 2** | Re-rank the candidate pool using a deep Neural Collaborative Filtering (NeuMF) model |
 | **Comparison** | Rigorously compare 3 configurations: SVD-only, NCF-only, and the full two-stage funnel |
+| **Improvement** | Replace Stage 1 with a feature-aware Two-Tower retriever, then adapt Stage 2 to it (hard negatives, side features, score fusion) |
 | **Analysis** | Study the effect of candidate pool size, data sparsity, and cold-start behavior on funnel performance |
 
 ---
@@ -86,6 +87,11 @@ This project implements a small-scale academic simulation of such a two-stage fu
            │   (K = 5 / 10 / 20)           │
            └───────────────────────────────┘
 ```
+
+**Improved funnel (notebooks 07–09):** Stage 1 becomes a **Two-Tower retriever** (user / movie towers
+with IDs + demographics / genres / year), and Stage 2 becomes a NeuMF trained on **hard negatives**
+from the retriever, with the same side features, whose score is **fused** with the retriever score:
+`score = α · z(Two-Tower) + (1 − α) · z(NeuMF)`.
 
 ### NeuMF Model Architecture
 
@@ -151,8 +157,29 @@ Based on: *He et al., "Neural Collaborative Filtering," WWW 2017*
 - **Training:** Binary Cross-Entropy loss with negative sampling (4 negatives per positive)
 - **Optimizer:** Adam (lr=0.001)
 - **Framework:** PyTorch
-- **Input:** User-item pairs from the candidate pool (not the full catalog)
-- **Output:** Click probability scores for ranking
+- **Explicit negatives:** watched-but-disliked movies (rating < 4) are also used as negatives
+- **Early stopping:** on validation NDCG@10 (patience 3), best weights restored
+- **Serving:** scores only the Stage 1 candidates (not the full catalog)
+- **Output:** probability that the user likes the movie (rating ≥ 4), used for ranking
+
+### Improvement — Two-Tower Retriever (Stage 1)
+
+Based on: *Yi et al., RecSys 2019; Covington et al., RecSys 2016*
+
+- **User tower:** user ID + gender, age group, occupation → MLP → 64-d (L2-normalised)
+- **Item tower:** movie ID + genre multi-hot + release-year bucket → MLP → 64-d (L2-normalised)
+- **Loss:** in-batch sampled softmax (τ = 0.05) with log-Q popularity correction
+- **Retrieval:** exact dot-product search over all 3,706 movies (fast enough; no ANN index needed)
+- **Early stopping:** validation Recall@100
+
+### Improvement — Retriever-aware Stage 2
+
+- **Hard negatives:** per positive, 2 movies sampled from the user's Two-Tower ranks 21–200
+  (training history only) + 2 random movies. The top 20 are skipped because they often contain
+  movies the user would like (false negatives).
+- **Side features:** `NeuMFWithFeatures` adds the same demographics / genres / year to the MLP branch.
+- **Score fusion:** z-normalised Two-Tower and NeuMF scores combined, α chosen on validation.
+- All choices (negative setting, epochs, α) are made on the **validation** split only.
 
 ### Comparison Matrix
 
@@ -162,6 +189,7 @@ Based on: *He et al., "Neural Collaborative Filtering," WWW 2017*
 | **Baseline A** | SVD (full catalog) | — | Traditional MF baseline |
 | **Baseline B** | Full catalog | NCF | Deep learning upper bound |
 | **Proposed** | SVD + CBF (Top-N) | NCF | Two-stage funnel |
+| **Improvement** | Two-Tower (Top-N) | NeuMF (hard negatives + features), fused with Stage 1 score | Improved funnel |
 
 ---
 
@@ -206,17 +234,23 @@ MovieRecSysProject/
 │   ├── 03_stage1_cbf.ipynb      ← Content-Based Filtering
 │   ├── 04_stage2_ncf.ipynb      ← Neural Collaborative Filtering
 │   ├── 05_funnel_pipeline.ipynb ← End-to-end Two-Stage Funnel
-│   └── 06_evaluation.ipynb      ← Comparative Evaluation
+│   ├── 06_evaluation.ipynb      ← Comparative Evaluation
+│   ├── 07_improvement_two_tower.ipynb ← Two-Tower retriever as Stage 1
+│   ├── 08_stage2_hard_negatives.ipynb ← NeuMF retrained on hard negatives + score fusion
+│   └── 09_neumf_features.ipynb  ← NeuMF with side features (2×2 study)
 │
 ├── src/
 │   ├── data/
 │   │   ├── loader.py            ← Data loading + temporal split
 │   │   └── preprocessor.py     ← Feature engineering + encoding
 │   ├── models/
+│   │   ├── popularity_model.py  ← Popularity baseline
 │   │   ├── svd_model.py         ← SVD candidate generator
 │   │   ├── cbf_model.py         ← Content-based filtering
-│   │   ├── ncf_model.py         ← NeuMF PyTorch model + trainer
-│   │   └── funnel_pipeline.py  ← Two-stage orchestrator
+│   │   ├── two_tower.py         ← Two-Tower retriever (improvement)
+│   │   ├── ncf_model.py         ← NeuMF / NeuMFWithFeatures + trainer
+│   │   ├── stage2.py            ← Hard-negative sampler, funnel validation, score fusion
+│   │   └── funnel_pipeline.py   ← Two-stage orchestrator
 │   ├── evaluation/
 │   │   └── metrics.py           ← All evaluation metrics (from scratch)
 │   └── utils/
@@ -240,7 +274,7 @@ MovieRecSysProject/
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/<your-username>/MovieRecSysProject.git
+git clone https://github.com/hsefakcay/MovieRecSysProject.git
 cd MovieRecSysProject
 ```
 
@@ -295,28 +329,17 @@ jupyter lab
 | 4 | `04_stage2_ncf.ipynb` | NeuMF training curves, ranking metrics |
 | 5 | `05_funnel_pipeline.ipynb` | End-to-end funnel evaluation |
 | 6 | `06_evaluation.ipynb` | Side-by-side comparison tables & plots |
+| 7 | `07_improvement_two_tower.ipynb` | Two-Tower training, Stage 1 recall, funnel comparison |
+| 8 | `08_stage2_hard_negatives.ipynb` | Hard-negative NeuMF variants, score fusion |
+| 9 | `09_neumf_features.ipynb` | Negatives × side features study |
 
-### Run as Python Scripts
-
-```bash
-# Data preprocessing
-python -m src.data.loader
-
-# Train SVD
-python -m src.models.svd_model --config experiments/config.yaml
-
-# Train NCF
-python -m src.models.ncf_model --config experiments/config.yaml
-
-# Full funnel evaluation
-python -m src.models.funnel_pipeline --config experiments/config.yaml
-```
+Notebooks 07–09 reuse `experiments/results/two_tower_checkpoint.pt` if it exists and retrain it
+otherwise. All code lives in `src/` and is imported by the notebooks; hyperparameters come from
+`experiments/config.yaml`.
 
 ---
 
 ## 📈 Results
-
-> Results will be updated as experiments are completed.
 
 ### Stage 1 — Candidate Coverage (Recall@N, relevant = rating ≥ 4)
 
@@ -339,6 +362,46 @@ python -m src.models.funnel_pipeline --config experiments/config.yaml
 \* Funnel AUC is computed over the whole catalog: movies not retrieved in Stage 1 are tied at the bottom,
 so it mainly reflects the Stage 1 recall ceiling. NeuMF test Logloss: 0.2394 (best epoch 10, early stopping).
 Funnel NDCG@10 vs N: 0.0572 (N=50), 0.0623 (N=100), 0.0671 (N=200).
+
+### Improvement 1 — Two-Tower as Stage 1 (notebook 07)
+
+| Method | Recall@50 | Recall@100 | Recall@200 |
+|--------|-----------|------------|------------|
+| SVD + CBF | 0.0775 | 0.1303 | 0.2140 |
+| Popularity | 0.1692 | 0.2609 | 0.3872 |
+| **Two-Tower** | **0.2591** | **0.3962** | **0.5634** |
+
+Two-Tower retrieves about **3× more** relevant movies than SVD + CBF at every N. With it, the funnel
+(NDCG@10 0.0742) catches up with NCF over the full catalog while scoring 100 instead of ~3,550 movies
+per user. However, Two-Tower's own ranking is already better than the same list re-ranked by NeuMF:
+**the bottleneck moved to Stage 2.**
+
+### Improvement 2 — Adapting Stage 2 (notebooks 08–09)
+
+Test NDCG@10, Two-Tower top-100 candidates (epochs and α chosen on validation):
+
+| Stage 2 | Funnel (TT → NeuMF) | Fusion (TT + NeuMF) |
+|---------|---------------------|---------------------|
+| NeuMF, IDs, random negatives (original) | 0.0712 | 0.0801 |
+| NeuMF, IDs, hard negatives | 0.0740 | 0.0802 |
+| NeuMF, IDs + features, random negatives | 0.0727 | 0.0807 |
+| NeuMF, IDs + features, hard negatives | **0.0747** | **0.0807** |
+| *Two-Tower only (reference)* | *0.0781* | |
+
+- **Hard negatives** fix the train/serve mismatch (NeuMF had learned to reject random movies, not to
+  order plausible ones): +4% for the funnel. Taking hard negatives from the very top of the list
+  hurts (false negatives), so ranks 1–20 are skipped.
+- **Side features** help in every setting, but only slightly (+0.0006 to +0.0022).
+- **Score fusion** is the best system overall (**0.0807**, vs 0.0781 for Two-Tower alone and 0.0730
+  for NCF-only): the ranker adds most value when it *complements* the retriever's score.
+- Same-seed reruns on the Apple GPU differ by ~0.0007 NDCG@10, so small gaps are within noise;
+  multi-seed results follow.
+
+> **Why are the numbers below 0.1?** Every model ranks ~3,550 unseen movies per user and must hit
+> the few (median 5) movies the user later rated ≥ 4. A random recommender scores NDCG@10 = 0.003,
+> and even a perfect one is capped at Precision@10 ≈ 0.57. Papers reporting 0.6–0.7 on MovieLens use
+> sampled evaluation (1 relevant + 99 random movies), which is much easier and can mislead
+> (Krichene & Rendle, KDD 2020).
 
 ---
 
@@ -368,6 +431,8 @@ Funnel NDCG@10 vs N: 0.0572 (N=50), 0.0623 (N=100), 0.0671 (N=200).
 
 6. Rendle, S., Freudenthaler, C., Gantner, Z., & Schmidt-Thieme, L. (2009). **BPR: Bayesian personalized ranking from implicit feedback.** *Proceedings of UAI 2009*.
 
+7. Krichene, W., & Rendle, S. (2020). **On sampled metrics for item recommendation.** *Proceedings of KDD 2020*, 1748–1757.
+
 ---
 
 ## 🔧 Configuration
@@ -380,6 +445,10 @@ stage1:
     n_factors: 100
     n_epochs: 20
   top_n_candidates: 100
+  two_tower:
+    out_dim: 64
+    temperature: 0.05
+    patience: 3
 
 stage2:
   ncf:
@@ -388,6 +457,7 @@ stage2:
     lr: 0.001
     n_negatives: 4
     n_epochs: 20
+    feat_dim: 8
 
 evaluation:
   K_values: [5, 10, 20]
