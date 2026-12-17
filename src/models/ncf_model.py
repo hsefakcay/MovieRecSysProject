@@ -170,6 +170,75 @@ class NeuMF(nn.Module):
         return self.sigmoid(logit)
 
 
+class NeuMFWithFeatures(NeuMF):
+    """
+    NeuMF whose MLP branch also sees side information:
+      user: gender, age group, occupation   (MovieLens users.dat)
+      item: genre multi-hot, release-year bucket (movies.dat)
+
+    Motivation (notebooks 07/08): Two-Tower uses these features, plain NeuMF
+    only sees IDs, so it cannot exploit "this user likes 90s dramas"-type
+    signals and learns nothing useful for sparse users/items.
+
+    The feature tables are stored as buffers and looked up by ID inside
+    forward(), so the call signature stays forward(user_ids, item_ids) and
+    NCFTrainer works unchanged. The GMF branch is kept ID-only (as in He et al.).
+
+    Args:
+        user_feats: dict from build_user_features() -> gender, age, occupation
+        item_feats: dict from build_item_features() -> genres, year
+        feat_dim:   embedding size per categorical field (and for the genre
+                    projection)
+    """
+
+    def __init__(
+        self,
+        n_users: int,
+        n_items: int,
+        user_feats: dict,
+        item_feats: dict,
+        feat_dim: int = 8,
+        mf_dim: int = 64,
+        mlp_layers: list[int] = [256, 128, 64, 32],
+        dropout: float = 0.2,
+    ):
+        super().__init__(n_users, n_items, mf_dim, mlp_layers, dropout)
+        as_long = lambda a: torch.as_tensor(np.asarray(a), dtype=torch.long)
+        self.register_buffer("u_gender", as_long(user_feats["gender"]))
+        self.register_buffer("u_age", as_long(user_feats["age"]))
+        self.register_buffer("u_occ", as_long(user_feats["occupation"]))
+        self.register_buffer("i_year", as_long(item_feats["year"]))
+        self.register_buffer("i_genres", torch.as_tensor(item_feats["genres"], dtype=torch.float32))
+
+        n = lambda t: int(t.max().item()) + 1
+        self.gender_emb = nn.Embedding(n(self.u_gender), feat_dim)
+        self.age_emb = nn.Embedding(n(self.u_age), feat_dim)
+        self.occ_emb = nn.Embedding(n(self.u_occ), feat_dim)
+        self.year_emb = nn.Embedding(n(self.i_year), feat_dim)
+        self.genre_proj = nn.Linear(self.i_genres.shape[1], feat_dim, bias=False)
+
+        # First MLP layer now takes IDs + 5 feature blocks
+        first = self.mlp[0]
+        self.mlp[0] = nn.Linear(first.in_features + 5 * feat_dim, first.out_features)
+        self._init_weights()
+
+    def forward(self, user_ids: torch.LongTensor, item_ids: torch.LongTensor) -> torch.Tensor:
+        gmf_out = self.mf_user_emb(user_ids) * self.mf_item_emb(item_ids)
+
+        genres = self.i_genres[item_ids]
+        genres = genres / genres.sum(-1, keepdim=True).clamp(min=1.0)   # mean over genres
+        mlp_input = torch.cat([
+            self.mlp_user_emb(user_ids), self.mlp_item_emb(item_ids),
+            self.gender_emb(self.u_gender[user_ids]), self.age_emb(self.u_age[user_ids]),
+            self.occ_emb(self.u_occ[user_ids]),
+            self.genre_proj(genres), self.year_emb(self.i_year[item_ids]),
+        ], dim=-1)
+        mlp_out = self.mlp(mlp_input)
+
+        logit = self.predict_layer(torch.cat([gmf_out, mlp_out], dim=-1)).squeeze(-1)
+        return self.sigmoid(logit)
+
+
 # ---------------------------------------------------------------------------
 # Trainer
 # ---------------------------------------------------------------------------
