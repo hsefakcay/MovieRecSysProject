@@ -41,6 +41,7 @@ stage2:
     explicit_negatives: true  # rated < 4 → label 0
     patience: 3               # early stopping on validation NDCG@10
     val_users: 1000           # users sampled for the per-epoch validation check
+    feat_dim: 8               # NeuMFWithFeatures: embedding size per side-information field
 
 evaluation:
   K_values: [5, 10, 20]
