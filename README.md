@@ -237,7 +237,8 @@ MovieRecSysProject/
 │   ├── 06_evaluation.ipynb      ← Comparative Evaluation
 │   ├── 07_improvement_two_tower.ipynb ← Two-Tower retriever as Stage 1
 │   ├── 08_stage2_hard_negatives.ipynb ← NeuMF retrained on hard negatives + score fusion
-│   └── 09_neumf_features.ipynb  ← NeuMF with side features (2×2 study)
+│   ├── 09_neumf_features.ipynb  ← NeuMF with side features (2×2 study)
+│   └── 10_seeds_coldstart.ipynb ← 3-seed robustness + cold-start / sparsity analysis
 │
 ├── src/
 │   ├── data/
@@ -252,7 +253,8 @@ MovieRecSysProject/
 │   │   ├── stage2.py            ← Hard-negative sampler, funnel validation, score fusion
 │   │   └── funnel_pipeline.py   ← Two-stage orchestrator
 │   ├── evaluation/
-│   │   └── metrics.py           ← All evaluation metrics (from scratch)
+│   │   ├── metrics.py           ← All evaluation metrics (from scratch)
+│   │   └── segments.py          ← Per-user metrics, user/item buckets (cold-start analysis)
 │   └── utils/
 │       └── helpers.py           ← Common utilities, seed setting, logging
 │
@@ -332,6 +334,7 @@ jupyter lab
 | 7 | `07_improvement_two_tower.ipynb` | Two-Tower training, Stage 1 recall, funnel comparison |
 | 8 | `08_stage2_hard_negatives.ipynb` | Hard-negative NeuMF variants, score fusion |
 | 9 | `09_neumf_features.ipynb` | Negatives × side features study |
+| 10 | `10_seeds_coldstart.ipynb` | 3-seed results, quality by user activity and movie popularity |
 
 Notebooks 07–09 reuse `experiments/results/two_tower_checkpoint.pt` if it exists and retrain it
 otherwise. All code lives in `src/` and is imported by the notebooks; hyperparameters come from
@@ -395,7 +398,36 @@ Test NDCG@10, Two-Tower top-100 candidates (epochs and α chosen on validation):
 - **Score fusion** is the best system overall (**0.0807**, vs 0.0781 for Two-Tower alone and 0.0730
   for NCF-only): the ranker adds most value when it *complements* the retriever's score.
 - Same-seed reruns on the Apple GPU differ by ~0.0007 NDCG@10, so small gaps are within noise;
-  multi-seed results follow.
+  see the 3-seed results below.
+
+### Robustness and cold-start analysis (notebook 10, 3 seeds)
+
+Every learned model retrained with seeds 42 / 43 / 44, NDCG@10 mean ± std:
+
+| System | NDCG@10 | Recall@10 | Catalog coverage |
+|--------|---------|-----------|------------------|
+| Popularity | 0.0560 ± 0.0000 | 0.0489 | 4.0% |
+| SVD-only | 0.0325 ± 0.0015 | 0.0276 | 22.5% |
+| NCF-only | 0.0709 ± 0.0015 | 0.0661 | 31.4% |
+| Original funnel (SVD+CBF → NeuMF) | 0.0619 ± 0.0007 | 0.0539 | 36.0% |
+| Two-Tower only | 0.0753 ± 0.0005 | 0.0802 | 52.5% |
+| Improved funnel (TT → NeuMF+features, hard negatives) | 0.0753 ± 0.0004 | 0.0764 | 34.4% |
+| **Improved funnel + fusion** | **0.0797 ± 0.0008** | **0.0833** | 44.9% |
+
+NDCG@10 by user activity (training ratings per user, quartiles):
+
+| System | 16–39 | 40–81 | 82–172 | 173+ |
+|--------|-------|-------|--------|------|
+| NCF-only | 0.0507 | 0.0525 | 0.0598 | **0.1209** |
+| Two-Tower only | 0.0759 | 0.0573 | 0.0559 | 0.1121 |
+| Improved funnel + fusion | **0.0771** | **0.0614** | **0.0615** | 0.1186 |
+
+- Fusion beats Two-Tower alone and NCF-only in **3/3 seeds**; the improved funnel beats the original
+  one by 22 %.
+- The gain is largest for **sparse users** (+50 % over NCF-only for the least active quarter): side
+  features help when there is little history. Heavy users are served best by the ID-only NCF.
+- Two-Tower is the only model that recommends relevant **cold movies** (no training ratings) and it
+  covers the most of the catalog; ID-based NeuMF recommends 96 % popular (head) movies.
 
 > **Why are the numbers below 0.1?** Every model ranks ~3,550 unseen movies per user and must hit
 > the few (median 5) movies the user later rated ≥ 4. A random recommender scores NDCG@10 = 0.003,
