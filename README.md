@@ -266,7 +266,9 @@ MovieRecSysProject/
 │   ├── intermediate_report/     ← IEEE 5-6 page report (main.tex + PDF, 11 Dec)
 │   └── final_report/            ← IEEE final report (02 Jan deadline)
 │
-└── demo/                        ← (planned) Streamlit interactive demo
+└── demo/
+    ├── prepare.py               ← loads / trains the demo models, picks fusion α on validation
+    └── app.py                   ← Streamlit interactive demo
 ```
 
 ---
@@ -335,6 +337,22 @@ jupyter lab
 | 8 | `08_stage2_hard_negatives.ipynb` | Hard-negative NeuMF variants, score fusion |
 | 9 | `09_neumf_features.ipynb` | Negatives × side features study |
 | 10 | `10_seeds_coldstart.ipynb` | 3-seed results, quality by user activity and movie popularity |
+
+### Interactive Demo (Streamlit)
+
+```bash
+python -m demo.prepare          # once: reuses notebook checkpoints, trains missing ones (~10 s if present)
+streamlit run demo/app.py       # opens http://localhost:8501
+```
+
+| Tab | What it shows |
+|-----|---------------|
+| 🎯 Recommendations | Pick a test user (or a random one, optionally from an activity group): profile, movies liked in the training period, and the top-10 lists of up to 4 systems side by side. ✅ marks movies the user really rated ≥ 4 in the unseen test period; hits and NDCG@10 per list. |
+| 🔍 How the funnel works | 3,706 → unseen movies → Top-N candidates → 10, how many liked movies survive Stage 1, the candidates ranked by Two-Tower vs NeuMF vs fusion, and NDCG@10 as a function of α for this user. |
+| 📊 Results | 3-seed offline results and the cold-start figures. |
+
+Sidebar controls: candidate pool size N (50 / 100 / 200) and fusion weight α (default = value chosen
+on validation). Everything runs locally; model files are not tracked by git.
 
 Notebooks 07–09 reuse `experiments/results/two_tower_checkpoint.pt` if it exists and retrain it
 otherwise. All code lives in `src/` and is imported by the notebooks; hyperparameters come from
