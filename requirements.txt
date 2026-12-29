@@ -1,13 +1,14 @@
-torch>=2.0.0
-numpy>=1.24.0
-pandas>=2.0.0
-scikit-learn>=1.3.0
-scikit-surprise>=1.1.3
-scipy>=1.11.0
-matplotlib>=3.7.0
-seaborn>=0.12.0
-tqdm>=4.65.0
-pyyaml>=6.0.0
-jupyter>=1.0.0
-jupyterlab>=4.0.0
-streamlit>=1.28.0
+# Exact versions used to produce the results in this repository.
+# Tested with Python 3.12 on macOS (Apple Silicon, MPS backend).
+torch==2.15.0
+numpy==2.5.5
+pandas==3.1.1
+scikit-learn==1.9.1
+scikit-surprise==1.1.5
+scipy==1.18.1
+matplotlib==3.11.2
+seaborn==0.13.2
+tqdm==4.70.1
+pyyaml==6.0.4
+jupyterlab==4.6.6
+streamlit==1.68.0
