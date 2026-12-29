@@ -296,6 +296,8 @@ source venv/bin/activate      # macOS/Linux
 pip install -r requirements.txt
 ```
 
+Versions are pinned to the exact environment used for the reported results (Python 3.12). Results were produced on an Apple Silicon Mac with the MPS backend; GPU kernels are not bit-for-bit deterministic, so re-training can shift scores slightly (see the 3-seed table for the expected spread).
+
 ### 4. Download MovieLens 1M Dataset
 
 ```bash
@@ -462,9 +464,10 @@ NDCG@10 by user activity (training ratings per user, quartiles):
 | 29 Oct 2026 | Project Topic | ✅ Accepted |
 | 04 Nov 2026 | Project Proposal (IEEE 1-2 pages) | ✅ Submitted |
 | 11 Dec 2026 | Intermediate Report (IEEE 5-6 pages) — postponed from 02 Dec ([PDF](reports/intermediate_report/26040201005_HuseyinSefaAkcay_MovieRecSysIntermediateReport.pdf)) | ✅ Completed |
-| 23 Dec 2026 | Demo/Presentation + All Code Submission | 🔜 Upcoming |
-| 23–30 Dec 2026 | Live Demo/Presentation | 🔜 Upcoming |
-| 02 Jan 2027 | Final Report | 🔜 Upcoming |
+| 20 Dec 2026 | All code: improvements, 3-seed / cold-start analysis, Streamlit demo | ✅ Completed |
+| 29 Dec 2026 | Presentation slides uploaded to OBS — moved from 23 Dec ([PDF](reports/presentation/26040201005_HuseyinSefaAkcay_MovieRecSysPresentation.pdf)) | ✅ Submitted |
+| 31 Dec 2026 | Final Report (IEEE) via OBS — moved from 02 Jan | 🔜 In progress |
+| 06 Jan 2027 | Live Demo/Presentation in class (second presentation week) | 🔜 Upcoming |
 ---
 
 ## 📚 References
